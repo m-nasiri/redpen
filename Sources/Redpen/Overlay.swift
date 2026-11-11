@@ -15,6 +15,13 @@ struct BadgeState: Equatable {
     let count: Int
 }
 
+/// How a card behaves once it is on screen.
+enum PopupMode {
+    case hover   // follows the mouse: leaves when the mouse leaves
+    case pinned  // opened by keyboard or as a notice: stays until replaced or dismissed
+    case modal   // a Rewrite result: stays until it is answered
+}
+
 private func color(_ kind: Issue.Kind) -> NSColor {
     switch kind {
     case .spelling: return .systemRed
@@ -22,6 +29,9 @@ private func color(_ kind: Issue.Kind) -> NSColor {
     case .style, .rewrite: return .systemBlue
     }
 }
+
+/// True when two issues are about the same words, even if one carries a longer explanation.
+private func sameSpot(_ a: Issue, _ b: Issue) -> Bool { a.range == b.range && a.original == b.original }
 
 // MARK: - Building blocks
 
@@ -54,6 +64,17 @@ private func install(_ stack: NSStackView, in panel: NSPanel, radius: CGFloat) {
         stack.trailingAnchor.constraint(equalTo: background.trailingAnchor),
     ])
     panel.contentView = background
+}
+
+/// Brings a panel to the front, with a short fade when it was hidden.
+private func reveal(_ panel: NSPanel) {
+    guard !panel.isVisible else { return panel.orderFrontRegardless() }
+    panel.alphaValue = 0
+    panel.orderFrontRegardless()
+    NSAnimationContext.runAnimationGroup { context in
+        context.duration = 0.12
+        panel.animator().alphaValue = 1
+    }
 }
 
 /// A rounded rectangle in one color. The color is resolved when drawing, so it follows
@@ -94,7 +115,7 @@ private func boxed(_ content: NSView, _ fill: NSColor) -> NSView {
     return box
 }
 
-private func label(_ text: String, size: CGFloat = 13, color: NSColor = .labelColor, width: CGFloat = 300) -> NSTextField {
+private func label(_ text: String, size: CGFloat = 13, color: NSColor = .labelColor, width: CGFloat = cardWidth) -> NSTextField {
     let l = NSTextField(wrappingLabelWithString: text)
     l.font = .systemFont(ofSize: size)
     l.textColor = color
@@ -163,18 +184,30 @@ private func snapshot(_ panel: NSPanel, _ name: String) {
 // MARK: - Underlines
 
 private final class MarksView: NSView {
-    var lines: [(rect: CGRect, color: NSColor, active: Bool)] = []
+    var lines: [(rect: CGRect, kind: Issue.Kind, active: Bool)] = []
 
     override func draw(_ dirtyRect: NSRect) {
         for line in lines {
+            let tint = color(line.kind)
             // The issue under the mouse gets a soft highlight, so it is clear what the card is about.
             if line.active {
-                line.color.withAlphaComponent(0.16).setFill()
+                tint.withAlphaComponent(0.16).setFill()
                 NSBezierPath(roundedRect: line.rect.insetBy(dx: -1, dy: -1), xRadius: 3, yRadius: 3).fill()
             }
-            line.color.setFill()
-            let underline = NSRect(x: line.rect.minX, y: line.rect.minY - 2, width: line.rect.width, height: 2)
-            NSBezierPath(roundedRect: underline, xRadius: 1, yRadius: 1).fill()
+            // The line style differs per type, so the types can be told apart without color:
+            // solid = spelling, dotted = grammar, dashed = Claude.
+            let path = NSBezierPath()
+            path.lineWidth = 2
+            path.lineCapStyle = .round
+            path.move(to: NSPoint(x: line.rect.minX + 1, y: line.rect.minY - 1))
+            path.line(to: NSPoint(x: line.rect.maxX - 1, y: line.rect.minY - 1))
+            switch line.kind {
+            case .spelling: break
+            case .grammar: path.setLineDash([0.1, 4], count: 2, phase: 0)
+            case .style, .rewrite: path.setLineDash([5, 4], count: 2, phase: 0)
+            }
+            tint.setStroke()
+            path.stroke()
         }
     }
 }
@@ -184,11 +217,14 @@ private final class MarksView: NSView {
 final class Overlay {
     var onApply: ((Issue, String) -> Void)?
     var onIgnore: ((Issue) -> Void)?
+    var onAction: ((Issue, String) -> Void)?
     var onProofread: (() -> Void)?
-    var onRewrite: (() -> Void)?
+    var onRewrite: ((String?) -> Void)?
     var onAllow: (() -> Void)?
-    /// The Rewrite result or notice that is on screen now, if any.
-    var presented: Issue? { popup.sticky ? popup.issue : nil }
+    /// The card on screen now, if any.
+    var current: Issue? { popup.issue }
+    /// The pinned or modal card on screen now, if any.
+    var presented: Issue? { popup.mode == .hover ? nil : popup.issue }
 
     private let panel = makePanel(shadow: false)
     private let view = MarksView()
@@ -196,6 +232,7 @@ final class Overlay {
     private let badge = Badge()
     private var marks: [Mark] = []
     private var lastScroll = Date.distantPast
+    private var hoverCandidate: Issue?
 
     init() {
         panel.ignoresMouseEvents = true
@@ -203,8 +240,9 @@ final class Overlay {
         panel.contentView = view
         popup.onApply = { [weak self] issue, replacement in self?.onApply?(issue, replacement) }
         popup.onIgnore = { [weak self] issue in self?.onIgnore?(issue) }
+        popup.onAction = { [weak self] issue, action in self?.onAction?(issue, action) }
         badge.onProofread = { [weak self] in self?.onProofread?() }
-        badge.onRewrite = { [weak self] in self?.onRewrite?() }
+        badge.onRewrite = { [weak self] goal in self?.onRewrite?(goal) }
         badge.onAllow = { [weak self] in self?.onAllow?() }
         // The panel ignores the mouse, so hover is detected with a global monitor and our own hit test.
         NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in self?.hover() }
@@ -219,7 +257,10 @@ final class Overlay {
         let scrolling = Date().timeIntervalSince(lastScroll) < 0.2
         // Shortest range first, so hover picks the most specific issue when two overlap.
         marks = scrolling ? [] : newMarks.sorted { $0.issue.range.length < $1.issue.range.length }
-        if let shown = popup.issue, !popup.sticky, !marks.contains(where: { $0.issue == shown }) { popup.hide() }
+        // A card about words that are no longer flagged has nothing to point at.
+        if let shown = popup.issue, shown.kind != .rewrite, !marks.contains(where: { sameSpot($0.issue, shown) }) {
+            popup.hide()
+        }
         render()
     }
 
@@ -234,7 +275,7 @@ final class Overlay {
         view.lines = marks.flatMap { m in
             m.rects.map {
                 (rect: toAppKit($0).offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY),
-                 color: color(m.issue.kind), active: m.issue == popup.issue)
+                 kind: m.issue.kind, active: popup.issue.map { sameSpot($0, m.issue) } ?? false)
             }
         }
         view.needsDisplay = true
@@ -243,16 +284,6 @@ final class Overlay {
 
     func updateBadge(_ state: BadgeState?) { badge.update(state) }
 
-    /// Debug aid: shows the cards and the open button without the mouse, so their pictures are
-    /// saved. Prefers one card with a tip and one without.
-    func preview() {
-        for mark in [marks.first { !$0.issue.tips.isEmpty }, marks.first { $0.issue.tips.isEmpty }].compactMap({ $0 }) {
-            popup.show(mark.issue, below: toAppKit(mark.rects[0]), sticky: false)
-        }
-        render()
-        badge.previewExpanded()
-    }
-
     /// No text field has focus: remove everything from the screen.
     func clear() {
         show([])
@@ -260,32 +291,75 @@ final class Overlay {
         badge.update(nil)
     }
 
-    /// Shows a Rewrite result or a notice next to the button. A Rewrite result stays until it is
-    /// answered; a notice disappears by itself.
-    func present(_ issue: Issue) {
-        let anchor = badge.frame == .zero ? NSRect(origin: NSEvent.mouseLocation, size: .zero) : badge.frame
-        popup.show(issue, below: anchor, sticky: true)
+    func dismiss() {
+        popup.hide()
+        render()
+    }
+
+    /// Shows a Rewrite result, an explanation, or a notice. A card about flagged words opens at
+    /// those words; the others open next to the button. A plain notice disappears by itself.
+    func present(_ issue: Issue, mode: PopupMode) {
+        var anchor = badge.frame == .zero ? NSRect(origin: NSEvent.mouseLocation, size: .zero) : badge.frame
+        if let mark = marks.first(where: { sameSpot($0.issue, issue) }) { anchor = toAppKit(mark.rects[0]) }
+        popup.show(issue, below: anchor, mode: mode)
         render()
         if issue.replacements.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-                if self?.popup.issue == issue { self?.popup.hide() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (issue.actions.isEmpty ? 6 : 12)) { [weak self] in
+                if self?.popup.issue == issue { self?.dismiss() }
             }
         }
     }
 
-    private func hover() {
-        // A Rewrite result waits for an answer. A notice does not block the suggestion cards.
-        if popup.sticky, !(popup.issue?.replacements.isEmpty ?? true) { return }
-        let before = popup.issue
-        defer { if popup.issue != before { render() } }
-        let p = NSEvent.mouseLocation
+    /// Keyboard navigation: opens the card of the next issue in reading order.
+    func showNext() {
+        let ordered = marks.sorted { $0.issue.range.location < $1.issue.range.location }
+        guard !ordered.isEmpty else { return }
+        let index = ordered.firstIndex { m in popup.issue.map { sameSpot($0, m.issue) } ?? false }
+        let next = ordered[((index ?? -1) + 1) % ordered.count]
+        popup.show(next.issue, below: toAppKit(next.rects[0]), mode: .pinned)
+        render()
+    }
+
+    /// Debug aid: shows cards and steps through the button's menus without the mouse, so their
+    /// pictures are saved. Prefers one card with a tip and one without.
+    func preview() {
+        for mark in [marks.first { !$0.issue.tips.isEmpty }, marks.first { $0.issue.tips.isEmpty }].compactMap({ $0 }) {
+            popup.show(mark.issue, below: toAppKit(mark.rects[0]), mode: .hover)
+        }
+        render()
+        snapshot(panel, "marks")
+        badge.previewNextMenu()
+    }
+
+    private func mark(at point: NSPoint) -> (mark: Mark, rect: NSRect)? {
         for m in marks {
-            guard let hit = m.rects.map(toAppKit).first(where: { $0.insetBy(dx: -2, dy: -3).contains(p) }) else { continue }
-            if popup.issue != m.issue { popup.show(m.issue, below: hit, sticky: false) }
+            if let hit = m.rects.map(toAppKit).first(where: { $0.insetBy(dx: -2, dy: -3).contains(point) }) { return (m, hit) }
+        }
+        return nil
+    }
+
+    private func hover() {
+        if popup.mode == .modal, popup.issue != nil { return }
+        let point = NSEvent.mouseLocation
+        if let (mark, rect) = mark(at: point) {
+            let alreadyShown = popup.issue.map { sameSpot($0, mark.issue) } ?? false
+            guard !alreadyShown, hoverCandidate != mark.issue else { return }
+            hoverCandidate = mark.issue
+            // A short delay, so the card does not open when the mouse only crosses the text.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, self.hoverCandidate == mark.issue else { return }
+                self.hoverCandidate = nil
+                guard self.mark(at: NSEvent.mouseLocation)?.mark.issue == mark.issue else { return }
+                self.popup.show(mark.issue, below: rect, mode: .hover)
+                self.render()
+            }
             return
         }
-        // Keep the card while the mouse travels from the word to the card.
-        if !popup.sticky, !popup.frame.insetBy(dx: -12, dy: -12).contains(p) { popup.hide() }
+        hoverCandidate = nil
+        // Keep a hover card while the mouse travels from the word to the card.
+        if popup.mode == .hover, popup.issue != nil, !popup.frame.insetBy(dx: -12, dy: -12).contains(point) {
+            dismiss()
+        }
     }
 }
 
@@ -296,9 +370,9 @@ final class Overlay {
 private final class Popup: NSObject {
     var onApply: ((Issue, String) -> Void)?
     var onIgnore: ((Issue) -> Void)?
+    var onAction: ((Issue, String) -> Void)?
     private(set) var issue: Issue?
-    /// A sticky card ignores mouse movement.
-    private(set) var sticky = false
+    private(set) var mode = PopupMode.hover
     var frame: NSRect { panel.isVisible ? panel.frame : .zero }
 
     private let panel = makePanel(shadow: true)
@@ -315,9 +389,9 @@ private final class Popup: NSObject {
         install(stack, in: panel, radius: 11)
     }
 
-    func show(_ issue: Issue, below rect: NSRect, sticky: Bool) {
+    func show(_ issue: Issue, below rect: NSRect, mode: PopupMode) {
         self.issue = issue
-        self.sticky = sticky
+        self.mode = mode
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let accent = color(issue.kind)
 
@@ -332,43 +406,64 @@ private final class Popup: NSObject {
         header.spacing = 6
         stack.addArrangedSubview(header)
 
-        // 2. The flagged words, struck through. A Rewrite covers the whole text, so it has none.
-        let flagged = issue.original.trimmingCharacters(in: .whitespacesAndNewlines)
-        if issue.kind != .rewrite, !flagged.isEmpty {
-            let struck = NSTextField(labelWithAttributedString: NSAttributedString(string: flagged, attributes: [
-                .strikethroughStyle: NSUnderlineStyle.single.rawValue,
-                .strikethroughColor: accent,
-                .foregroundColor: NSColor.secondaryLabelColor,
-                .font: NSFont.systemFont(ofSize: 13),
-            ]))
-            struck.lineBreakMode = .byTruncatingTail
-            struck.widthAnchor.constraint(lessThanOrEqualToConstant: 300).isActive = true
-            stack.addArrangedSubview(struck)
-        }
-
-        // 3. A long replacement does not fit in a button, so it is shown as text.
         let replacements = Array(issue.replacements.prefix(3))
-        for replacement in replacements where replacement.count > 40 {
-            stack.addArrangedSubview(boxed(label(replacement, width: 282), NSColor.labelColor.withAlphaComponent(0.06)))
+        let flagged = issue.original.trimmingCharacters(in: .whitespacesAndNewlines)
+        if issue.kind == .rewrite, let rewritten = replacements.first {
+            // 2a. A Rewrite shows what changed: removed words struck through in red, new words in green.
+            let text = NSMutableAttributedString()
+            for (word, change) in wordDiff(issue.original, rewritten) {
+                var attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]
+                switch change {
+                case .same: break
+                case .removed:
+                    attributes[.foregroundColor] = NSColor.systemRed
+                    attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                case .added:
+                    attributes[.foregroundColor] = NSColor.systemGreen
+                    attributes[.font] = NSFont.systemFont(ofSize: 13, weight: .semibold)
+                }
+                text.append(NSAttributedString(string: word, attributes: attributes))
+                text.append(NSAttributedString(string: " ", attributes: [.font: NSFont.systemFont(ofSize: 13)]))
+            }
+            let changes = label("", width: cardWidth - 18)
+            changes.attributedStringValue = text
+            stack.addArrangedSubview(boxed(changes, NSColor.labelColor.withAlphaComponent(0.06)))
+        } else {
+            // 2b. The flagged words, struck through.
+            if !flagged.isEmpty {
+                let struck = NSTextField(labelWithAttributedString: NSAttributedString(string: flagged, attributes: [
+                    .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                    .strikethroughColor: accent,
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                    .font: NSFont.systemFont(ofSize: 13),
+                ]))
+                struck.lineBreakMode = .byTruncatingTail
+                struck.widthAnchor.constraint(lessThanOrEqualToConstant: cardWidth).isActive = true
+                stack.addArrangedSubview(struck)
+            }
+            // A long replacement does not fit in a button, so it is shown as text.
+            for replacement in replacements where replacement.count > 40 {
+                stack.addArrangedSubview(boxed(label(replacement, width: cardWidth - 18), NSColor.labelColor.withAlphaComponent(0.06)))
+            }
         }
 
-        // 4. What is wrong, then the rule to remember.
+        // 3. What is wrong, then the rule to remember.
         if !issue.message.isEmpty { stack.addArrangedSubview(label(issue.message)) }
         for tip in issue.tips {
-            stack.addArrangedSubview(boxed(label("💡 " + tip, size: 12, width: 282), NSColor.systemYellow.withAlphaComponent(0.20)))
+            stack.addArrangedSubview(boxed(label("💡 " + tip, size: 12, width: cardWidth - 18), NSColor.systemYellow.withAlphaComponent(0.20)))
         }
 
-        // 5. The fixes, then Ignore.
+        // 4. The fixes, then Ignore.
         let buttons = NSStackView()
         buttons.spacing = 8
         buttons.alignment = .centerY
-        let titles = replacements.map { $0.isEmpty ? "Remove" : $0.count > 40 ? "Apply" : $0 }
+        let titles = replacements.map { $0.isEmpty ? "Remove" : $0.count > 40 || issue.kind == .rewrite ? "Apply" : $0 }
         for (i, title) in titles.enumerated() {
             let button = PillButton(title, fill: accent, target: self, action: #selector(apply(_:)))
             button.tag = i
             buttons.addArrangedSubview(button)
         }
-        buttons.addArrangedSubview(textButton(sticky ? "Dismiss" : "Ignore", color: .secondaryLabelColor,
+        buttons.addArrangedSubview(textButton(issue.kind == .rewrite ? "Dismiss" : "Ignore", color: .secondaryLabelColor,
                                               target: self, action: #selector(ignore(_:))))
         // Several long fixes do not fit side by side.
         if titles.map(\.count).reduce(0, +) > 30 {
@@ -376,6 +471,16 @@ private final class Popup: NSObject {
             buttons.alignment = .leading
         }
         stack.addArrangedSubview(buttons)
+
+        // 5. Extra actions, as links.
+        if !issue.actions.isEmpty {
+            let links = NSStackView()
+            links.spacing = 14
+            for action in issue.actions {
+                links.addArrangedSubview(textButton(action, color: .linkColor, target: self, action: #selector(act(_:))))
+            }
+            stack.addArrangedSubview(links)
+        }
 
         let size = stack.fittingSize
         let screen = NSScreen.screens.first { $0.frame.contains(rect.origin) } ?? NSScreen.screens[0]
@@ -386,13 +491,13 @@ private final class Popup: NSObject {
         if y < area.minY + 8 { y = rect.maxY + 6 }  // no room below: show the card above
         y = min(y, area.maxY - size.height - 8)
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
-        panel.orderFrontRegardless()
+        reveal(panel)
         snapshot(panel, "card-" + issue.category.lowercased().filter(\.isLetter))
     }
 
     func hide() {
         issue = nil
-        sticky = false
+        mode = .hover
         panel.orderOut(nil)
     }
 
@@ -407,6 +512,12 @@ private final class Popup: NSObject {
         hide()
         onIgnore?(issue)
     }
+
+    @objc private func act(_ sender: NSButton) {
+        guard let issue else { return }
+        hide()
+        onAction?(issue, sender.title)
+    }
 }
 
 // MARK: - Button at the text field
@@ -415,20 +526,22 @@ private final class Popup: NSObject {
 /// Nothing is sent to Claude until one of them is clicked.
 private final class Badge: NSObject {
     var onProofread: (() -> Void)?
-    var onRewrite: (() -> Void)?
+    var onRewrite: ((String?) -> Void)?
     var onAllow: (() -> Void)?
     var frame: NSRect { panel.isVisible ? panel.frame : .zero }
+
+    private enum Menu { case closed, actions, goals }
 
     private let panel = makePanel(shadow: true)
     private let stack = NSStackView()
     private var state: BadgeState?
-    private var expanded = false
+    private var menu = Menu.closed
 
     override init() {
         super.init()
         panel.level = .statusBar
         stack.orientation = .horizontal
-        stack.spacing = 8
+        stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 3, left: 3, bottom: 3, right: 3)
         install(stack, in: panel, radius: 15)
     }
@@ -436,7 +549,7 @@ private final class Badge: NSObject {
     func update(_ new: BadgeState?) {
         guard let new else {
             state = nil
-            expanded = false
+            menu = .closed
             panel.orderOut(nil)
             return
         }
@@ -448,7 +561,7 @@ private final class Badge: NSObject {
             state = new
             if contentChanged { rebuild() } else if moved { place() }
         }
-        if !panel.isVisible { panel.orderFrontRegardless() }
+        reveal(panel)
     }
 
     private func rebuild() {
@@ -464,24 +577,31 @@ private final class Badge: NSObject {
             text.textColor = .secondaryLabelColor
             stack.addArrangedSubview(spinner)
             stack.addArrangedSubview(text)
-            stack.edgeInsets.right = 10
             stack.edgeInsets.left = 8
+            stack.edgeInsets.right = 10
         } else {
-            stack.edgeInsets.left = 3
             // Green check: nothing found. Red number: how many issues are underlined.
-            let main = PillButton(state.count == 0 ? "✓" : "\(state.count)",
-                                  fill: state.count == 0 ? .systemGreen : .systemRed,
-                                  target: self, action: #selector(toggle))
-            stack.addArrangedSubview(main)
-            if expanded {
-                if state.allowed {
-                    stack.addArrangedSubview(textButton("Proofread", symbol: "text.magnifyingglass", target: self, action: #selector(proofread)))
-                    stack.addArrangedSubview(textButton("Rewrite", symbol: "wand.and.stars", target: self, action: #selector(rewrite)))
-                } else {
-                    stack.addArrangedSubview(textButton("Allow Claude in \(state.appName)", symbol: "lock.open", target: self, action: #selector(allow)))
+            stack.addArrangedSubview(PillButton(state.count == 0 ? "✓" : "\(state.count)",
+                                                fill: state.count == 0 ? .systemGreen : .systemRed,
+                                                target: self, action: #selector(toggle)))
+            switch menu {
+            case .closed:
+                break
+            case .actions where state.allowed:
+                stack.addArrangedSubview(textButton("Proofread", symbol: "text.magnifyingglass", target: self, action: #selector(proofread)))
+                stack.addArrangedSubview(textButton("Rewrite", symbol: "wand.and.stars", target: self, action: #selector(showGoals)))
+            case .actions:
+                stack.addArrangedSubview(textButton("Allow Claude in \(state.appName)", symbol: "lock.open", target: self, action: #selector(allow)))
+            case .goals:
+                // What kind of rewrite? Each choice adds one instruction to the request.
+                for (i, goal) in rewriteGoals.enumerated() {
+                    let button = textButton(goal.title, target: self, action: #selector(rewrite(_:)))
+                    button.tag = i
+                    stack.addArrangedSubview(button)
                 }
             }
-            stack.edgeInsets.right = expanded ? 10 : 3
+            stack.edgeInsets.left = 3
+            stack.edgeInsets.right = menu == .closed ? 3 : 12
         }
         place()
     }
@@ -490,38 +610,44 @@ private final class Badge: NSObject {
         guard let state else { return }
         let size = stack.fittingSize
         let field = toAppKit(state.anchor)
-        // ponytail: sits inside the field's top-right corner, so it can cover the end of the
-        // first line. Make it draggable or per-app positioned if that gets in the way.
+        // ponytail: sits inside the field's top-right corner. It hides while the user types, but
+        // it can still cover the end of the first line. Make it draggable if that gets in the way.
         panel.setFrame(NSRect(x: field.maxX - size.width - 6, y: field.maxY - size.height - 4,
                               width: size.width, height: size.height), display: true)
-        snapshot(panel, "badge-\(state.busy ? "busy" : expanded ? "open" : state.count == 0 ? "clean" : "count")")
+        let name = state.busy ? "busy" : menu == .actions ? "open" : menu == .goals ? "goals" : state.count == 0 ? "clean" : "count"
+        snapshot(panel, "badge-\(name)")
     }
 
-    /// Debug aid: opens the actions as a click on the button would.
-    func previewExpanded() {
-        expanded = true
+    /// Debug aid: steps through the menus as clicks would.
+    func previewNextMenu() {
+        menu = menu == .closed ? .actions : menu == .actions ? .goals : .closed
         rebuild()
     }
 
     @objc private func toggle() {
-        expanded.toggle()
+        menu = menu == .closed ? .actions : .closed
         rebuild()
     }
 
     @objc private func proofread() {
-        expanded = false
+        menu = .closed
         rebuild()
         onProofread?()
     }
 
-    @objc private func rewrite() {
-        expanded = false
+    @objc private func showGoals() {
+        menu = .goals
         rebuild()
-        onRewrite?()
+    }
+
+    @objc private func rewrite(_ sender: NSButton) {
+        menu = .closed
+        rebuild()
+        onRewrite?(rewriteGoals[sender.tag].instruction)
     }
 
     @objc private func allow() {
-        // Stays expanded: the next poll sees the new setting and shows Proofread and Rewrite.
+        // Stays open: the next poll sees the new setting and shows Proofread and Rewrite.
         onAllow?()
     }
 }
