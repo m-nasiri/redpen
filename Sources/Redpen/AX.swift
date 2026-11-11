@@ -67,6 +67,7 @@ func describe(_ el: AXUIElement) -> String {
     AXUIElementCopyAttributeNames(el, &names)
     AXUIElementCopyParameterizedAttributeNames(el, &params)
     return "role=\(el.string(kAXRoleAttribute) ?? "?") subrole=\(el.string(kAXSubroleAttribute) ?? "-")"
+        + " title=\(el.string(kAXTitleAttribute) ?? "-") description=\(el.string(kAXDescriptionAttribute) ?? "-")"
         + " attrs=\(names as? [String] ?? []) params=\(params as? [String] ?? [])"
 }
 
@@ -120,8 +121,21 @@ func textSegments(of root: AXUIElement, text: String) -> [Segment] {
     return out
 }
 
-private let chromiumBrowsers: Set<String> = [
+/// Apps without live checking. In a terminal, the text is commands and output, not prose, and
+/// it cannot be edited in place. VS Code shows its editor text to accessibility clients only in
+/// screen reader mode, which changes how the editor behaves, so Redpen does not switch that on.
+/// In these apps the keyboard shortcuts work on the selected text instead.
+let selectionOnlyApps: Set<String> = [
+    "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
+    "net.kovidgoyal.kitty", "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium",
+    "com.todesktop.230313mzl4w4u92",  // Cursor
+]
+
+/// Apps that build the accessibility tree of their web content only for assistive clients:
+/// Chromium browsers, and the WebKit apps Safari and Mail (the message editor is a web view).
+private let webContentApps: Set<String> = [
     "com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.Browser",
+    "com.apple.Safari", "com.apple.mail",
 ]
 
 /// The element that has keyboard focus in the frontmost app, or nil.
@@ -135,9 +149,9 @@ func focusedElement() -> AXUIElement? {
         AXUIElementSetMessagingTimeout(appElement, 0.25)
         // Electron apps (Slack, VS Code) expose their accessibility tree only after this.
         appElement.set("AXManualAccessibility", kCFBooleanTrue)
-        // Chromium browsers need this flag instead. It is the flag VoiceOver sets, and it can
-        // change window animations in some window managers, so it is limited to browsers.
-        if chromiumBrowsers.contains(app.bundleIdentifier ?? "") {
+        // These apps need this flag instead. It is the flag VoiceOver sets, and it can change
+        // window animations in some window managers, so it is limited to the apps that need it.
+        if webContentApps.contains(app.bundleIdentifier ?? "") {
             appElement.set("AXEnhancedUserInterface", kCFBooleanTrue)
         }
     }

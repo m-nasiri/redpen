@@ -83,6 +83,8 @@ func wordDiff(_ old: String, _ new: String) -> [(text: String, change: Change)] 
 func localIssues(in text: String) -> [Issue] {
     let ns = text as NSString
     let checker = NSSpellChecker.shared
+    let language = Settings.isBritish ? "en_GB" : "en_US"
+    checker.setLanguage(language)
     let types: NSTextCheckingResult.CheckingType = [.spelling, .grammar]
     let results = checker.check(
         text, range: NSRange(location: 0, length: ns.length), types: types.rawValue,
@@ -92,7 +94,7 @@ func localIssues(in text: String) -> [Issue] {
         switch r.resultType {
         case .spelling:
             let guesses = checker.guesses(
-                forWordRange: r.range, in: text, language: nil, inSpellDocumentWithTag: 0) ?? []
+                forWordRange: r.range, in: text, language: language, inSpellDocumentWithTag: 0) ?? []
             issues.append(Issue(kind: .spelling, range: r.range, original: ns.substring(with: r.range),
                                 category: "Spelling", message: "This word is not in the dictionary.",
                                 replacements: Array(guesses.prefix(3))))
@@ -172,6 +174,12 @@ final class HarperChecker {
     /// Results for exactly this text, or nothing while a check is still running.
     func cached(_ text: String) -> [Issue] { text == checkedText ? issues : [] }
 
+    /// Forgets the last result, for example after the dialect changed.
+    func reset() {
+        checkedText = ""
+        issues = []
+    }
+
     // ponytail: starts one process per check (about 0.25 s, mostly dictionary loading).
     // Keep `harper-ls` running and talk LSP to it if that delay or the CPU cost matters.
     func check(_ text: String) {
@@ -182,7 +190,7 @@ final class HarperChecker {
         DispatchQueue.global(qos: .userInitiated).async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: exe)
-            p.arguments = ["lint", "--format", "json", "--quiet"]
+            p.arguments = ["lint", "--format", "json", "--quiet", "--dialect", Settings.isBritish ? "uk" : "us"]
             let stdin = Pipe(), stdout = Pipe()
             p.standardInput = stdin
             p.standardOutput = stdout
@@ -345,7 +353,7 @@ final class ClaudeChecker {
     }
 
     private static func call(_ mode: ClaudeMode, _ text: String) -> Result<[Suggestion], ClaudeFailure> {
-        let prompt: String
+        var prompt: String
         var message = "<text>\(text)</text>"
         switch mode {
         case .proofread:
@@ -356,6 +364,7 @@ final class ClaudeChecker {
             prompt = explainPrompt + explainFormat
             message += "<flagged>\(flagged)</flagged><note>\(note)</note>"
         }
+        prompt += Settings.isBritish ? " Use British English spelling." : " Use American English spelling."
         let p = Process()
         // A login shell finds `claude` on the user's PATH; apps started from Finder have a minimal PATH.
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")

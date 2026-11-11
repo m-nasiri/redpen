@@ -79,8 +79,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 on: Settings.contains(Settings.claudeApps, id), value: [Settings.claudeApps, id])
             add("Turn Redpen off in \(name)", #selector(toggleList(_:)), to: menu,
                 on: Settings.contains(Settings.excludedApps, id), value: [Settings.excludedApps, id])
+            add("Move the counter to the next corner in \(name)", #selector(moveCounter(_:)), to: menu, value: [id])
             menu.addItem(.separator())
         }
+        add("British English", #selector(toggleBritish), to: menu, on: Settings.isBritish)
         // Problems are shown here, so "no underline" is never confused with "checker is broken".
         if !HarperChecker.isInstalled {
             menu.addItem(withTitle: "Harper is not installed: grammar checks are limited", action: nil, keyEquivalent: "")
@@ -109,6 +111,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleList(_ sender: NSMenuItem) {
         guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
         Settings.toggle(pair[0], pair[1])
+    }
+
+    @objc private func moveCounter(_ sender: NSMenuItem) {
+        guard let id = (sender.representedObject as? [String])?.first else { return }
+        Settings.moveCounter(in: id)
+        engine.scheduleUpdate()
+    }
+
+    @objc private func toggleBritish() {
+        UserDefaults.standard.set(!Settings.isBritish, forKey: Settings.british)
+        engine.settingsChanged()
     }
 
     @objc private func showProgress() { Windows.show("Your progress", LearningView()) }

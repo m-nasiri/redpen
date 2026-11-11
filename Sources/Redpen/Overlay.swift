@@ -13,6 +13,9 @@ struct BadgeState: Equatable {
     let allowed: Bool
     let appName: String
     let count: Int
+    /// Which corner of the field the counter sits in: 0 top right, 1 bottom right,
+    /// 2 bottom left, 3 top left.
+    var corner = 0
 }
 
 /// How a card behaves once it is on screen.
@@ -221,6 +224,7 @@ final class Overlay {
     var onProofread: (() -> Void)?
     var onRewrite: ((String?) -> Void)?
     var onAllow: (() -> Void)?
+    var onScroll: (() -> Void)?
     /// The card on screen now, if any.
     var current: Issue? { popup.issue }
     /// The pinned or modal card on screen now, if any.
@@ -250,6 +254,7 @@ final class Overlay {
         NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] _ in
             self?.lastScroll = Date()
             self?.show([])
+            self?.onScroll?()  // the engine redraws once the scrolling stops
         }
     }
 
@@ -287,7 +292,7 @@ final class Overlay {
     /// No text field has focus: remove everything from the screen.
     func clear() {
         show([])
-        popup.hide()
+        if !popup.floating { popup.hide() }  // a selection-mode card belongs to no field
         badge.update(nil)
     }
 
@@ -298,10 +303,11 @@ final class Overlay {
 
     /// Shows a Rewrite result, an explanation, or a notice. A card about flagged words opens at
     /// those words; the others open next to the button. A plain notice disappears by itself.
-    func present(_ issue: Issue, mode: PopupMode) {
+    func present(_ issue: Issue, mode: PopupMode, floating: Bool = false) {
         var anchor = badge.frame == .zero ? NSRect(origin: NSEvent.mouseLocation, size: .zero) : badge.frame
         if let mark = marks.first(where: { sameSpot($0.issue, issue) }) { anchor = toAppKit(mark.rects[0]) }
         popup.show(issue, below: anchor, mode: mode)
+        popup.floating = floating
         render()
         if issue.replacements.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + (issue.actions.isEmpty ? 6 : 12)) { [weak self] in
@@ -373,6 +379,8 @@ private final class Popup: NSObject {
     var onAction: ((Issue, String) -> Void)?
     private(set) var issue: Issue?
     private(set) var mode = PopupMode.hover
+    /// True for a card that is not tied to a text field (selection mode).
+    var floating = false
     var frame: NSRect { panel.isVisible ? panel.frame : .zero }
 
     private let panel = makePanel(shadow: true)
@@ -498,6 +506,7 @@ private final class Popup: NSObject {
     func hide() {
         issue = nil
         mode = .hover
+        floating = false
         panel.orderOut(nil)
     }
 
@@ -557,6 +566,7 @@ private final class Badge: NSObject {
             let moved = state.map { $0.anchor != new.anchor } ?? true
             let contentChanged = state.map {
                 $0.busy != new.busy || $0.allowed != new.allowed || $0.appName != new.appName || $0.count != new.count
+                    || $0.corner != new.corner
             } ?? true
             state = new
             if contentChanged { rebuild() } else if moved { place() }
@@ -610,9 +620,12 @@ private final class Badge: NSObject {
         guard let state else { return }
         let size = stack.fittingSize
         let field = toAppKit(state.anchor)
-        // ponytail: sits inside the field's top-right corner. It hides while the user types, but
-        // it can still cover the end of the first line. Make it draggable if that gets in the way.
-        panel.setFrame(NSRect(x: field.maxX - size.width - 6, y: field.maxY - size.height - 4,
+        // The counter sits inside one corner of the field. The corner is a per-app setting,
+        // because each app keeps its own buttons in a different place.
+        let right = state.corner == 0 || state.corner == 1
+        let top = state.corner == 0 || state.corner == 3
+        panel.setFrame(NSRect(x: right ? field.maxX - size.width - 6 : field.minX + 6,
+                              y: top ? field.maxY - size.height - 4 : field.minY + 4,
                               width: size.width, height: size.height), display: true)
         let name = state.busy ? "busy" : menu == .actions ? "open" : menu == .goals ? "goals" : state.count == 0 ? "clean" : "count"
         snapshot(panel, "badge-\(name)")

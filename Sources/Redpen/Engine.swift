@@ -8,6 +8,18 @@ enum Settings {
     static let ignored = "ignored"            // exact words and phrases the user chose to ignore
     static let dictionary = "dictionary"      // lowercase words that are never spelling mistakes
     static let welcomed = "welcomed"
+    static let british = "britishEnglish"     // Bool: British instead of American English
+    static let corners = "counterCorners"     // [bundle id: corner number], see BadgeState.corner
+
+    static var isBritish: Bool { UserDefaults.standard.bool(forKey: british) }
+    static func corner(for bundle: String) -> Int {
+        (UserDefaults.standard.dictionary(forKey: corners) as? [String: Int])?[bundle] ?? 0
+    }
+    static func moveCounter(in bundle: String) {
+        var all = UserDefaults.standard.dictionary(forKey: corners) as? [String: Int] ?? [:]
+        all[bundle] = (corner(for: bundle) + 1) % 4
+        UserDefaults.standard.set(all, forKey: corners)
+    }
 
     static func list(_ key: String) -> [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
     static func contains(_ key: String, _ value: String) -> Bool { list(key).contains(value) }
@@ -73,6 +85,7 @@ enum Action {
     static let addToDictionary = "Add to dictionary"
     static let fixAllSpelling = "Fix all spelling"
     static let applyAll = "Apply all"
+    static let copy = "Copy"
 }
 
 /// The main loop: read the focused field, check it, draw underlines, apply fixes.
@@ -108,14 +121,87 @@ final class Engine {
         overlay.onAllow = { [weak self] in
             if let id = self?.app?.bundleIdentifier { Settings.toggle(Settings.claudeApps, id) }
         }
-        // ponytail: polling at 4 Hz handles typing, focus changes, window moves, and scrolling
-        // with one code path. Underlines can lag by up to 250 ms. Switch to AXObserver
-        // notifications if the lag or the idle CPU cost matters.
-        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        overlay.onScroll = { [weak self] in self?.scheduleUpdate(after: 0.25) }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.scheduleUpdate() }
+        // Safety net: some apps do not report every change, and nothing reports a layout shift.
+        // ponytail: 1.5 s is a guess. Lengthen it if idle CPU matters, shorten it if underlines
+        // are seen out of place for too long.
+        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.scheduleUpdate() }
+        scheduleUpdate()
         if debug { installTestHooks() }
     }
 
+    // MARK: - Updates
+    //
+    // Redpen does not poll. The target app tells us when something changes (focus, text,
+    // selection, window position), and each notification schedules one update.
+
+    private var observer: AXObserver?
+    private var observedPid: pid_t = 0
+    private var observedElement: AXUIElement?
+    private var pendingUpdate: DispatchWorkItem?
+    private var pendingUpdateTime = Date.distantFuture
+    private var lastTick = Date.distantPast
+
+    /// Runs `tick` soon. Requests are merged: there is at most one pending update, and at most
+    /// ten updates per second, however fast the notifications arrive while the user types.
+    func scheduleUpdate(after delay: TimeInterval = 0.03) {
+        let time = max(Date().addingTimeInterval(delay), lastTick.addingTimeInterval(0.1))
+        if pendingUpdate != nil, pendingUpdateTime <= time { return }
+        pendingUpdate?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.pendingUpdate = nil
+            self?.tick()
+        }
+        pendingUpdate = item
+        pendingUpdateTime = time
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, time.timeIntervalSinceNow), execute: item)
+    }
+
+    /// Listens to the accessibility notifications of one app.
+    private func observe(_ app: NSRunningApplication?) {
+        if let old = observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), .defaultMode)
+        }
+        observer = nil
+        observedElement = nil
+        observedPid = app?.processIdentifier ?? 0
+        guard let app, app.processIdentifier != getpid(), AXIsProcessTrusted() else { return }
+        // A C callback cannot capture `self`, so it arrives through the context pointer.
+        let callback: AXObserverCallback = { _, _, _, context in
+            if let context { Unmanaged<Engine>.fromOpaque(context).takeUnretainedValue().scheduleUpdate() }
+        }
+        var created: AXObserver?
+        guard AXObserverCreate(app.processIdentifier, callback, &created) == .success, let created else { return }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        for name in [kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
+                     kAXWindowMovedNotification, kAXWindowResizedNotification,
+                     kAXValueChangedNotification, kAXSelectedTextChangedNotification] {
+            AXObserverAddNotification(created, appElement, name as CFString, Unmanaged.passUnretained(self).toOpaque())
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+        observer = created
+    }
+
+    /// Some apps report text changes only to observers of the text field itself.
+    private func observeField(_ el: AXUIElement) {
+        guard let observer else { return }
+        let names = [kAXValueChangedNotification, kAXSelectedTextChangedNotification]
+        if let old = observedElement { names.forEach { AXObserverRemoveNotification(observer, old, $0 as CFString) } }
+        names.forEach { AXObserverAddNotification(observer, el, $0 as CFString, Unmanaged.passUnretained(self).toOpaque()) }
+        observedElement = el
+    }
+
     // MARK: - Commands (button, keyboard shortcuts)
+
+    /// A setting that affects the checkers changed: check the current text again.
+    func settingsChanged() {
+        harper.reset()
+        recompute()
+        harper.check(text)
+    }
 
     func proofread() { askClaude(.proofread) }
     func rewrite(goal: String? = nil) { askClaude(.rewrite(goal: goal)) }
@@ -129,9 +215,20 @@ final class Engine {
     }
 
     private func tick() {
+        lastTick = Date()
+        if debug {
+            // One line per update, so the update rate can be measured.
+            let stamp = String(format: "%.2f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))
+            lastLog = ""
+            log("tick \(stamp)")
+        }
         app = NSWorkspace.shared.frontmostApplication
-        let excluded = Settings.contains(Settings.excludedApps, app?.bundleIdentifier ?? "")
-        let focused = AXIsProcessTrusted() && !excluded ? focusedElement() : nil
+        let bundle = app?.bundleIdentifier ?? ""
+        if app?.processIdentifier != observedPid || (observer == nil && AXIsProcessTrusted()) { observe(app) }
+        let excluded = Settings.contains(Settings.excludedApps, bundle)
+        // Terminals and code editors get no live checking (see `selectionOnlyApps`).
+        let live = AXIsProcessTrusted() && !excluded && !selectionOnlyApps.contains(bundle)
+        let focused = live ? focusedElement() : nil
         guard let el = focused, isEditableText(el),
               let value = el.string(kAXValueAttribute), (value as NSString).length <= 20_000 else {
             element = nil
@@ -150,6 +247,8 @@ final class Engine {
         if !sameElement {
             suggestions = []  // Proofread results belong to one field
             fixQueue = []
+            observeField(el)
+            if debug { log("field: " + describe(el) + "\n" + dumpTree(el)) }
         }
         if !sameElement || value != text {
             if sameElement { lastEdit = Date() }
@@ -162,6 +261,14 @@ final class Engine {
         if segmentsStale { refreshGeometry(el) }
         layout()
         continueFixAll()
+        // Two things happen without a notification: the next step of "Fix all", and the
+        // counter coming back one second after the last keystroke.
+        let sinceEdit = Date().timeIntervalSince(lastEdit)
+        if !fixQueue.isEmpty {
+            scheduleUpdate(after: 0.3)
+        } else if sinceEdit < 1 {
+            scheduleUpdate(after: 1.05 - sinceEdit)
+        }
     }
 
     // MARK: - Issues
@@ -204,6 +311,7 @@ final class Engine {
         }
         let ignored = Set(Settings.list(Settings.ignored))
         issues = (all + style).filter { !ignored.contains($0.original) }
+        scheduleUpdate()  // draw the new list
     }
 
     private func perform(_ action: String, on issue: Issue) {
@@ -217,6 +325,11 @@ final class Engine {
             fixQueue = issues.filter { $0.kind == .style }
         case Action.explain:
             askClaude(.explain(flagged: issue.original, note: issue.message), about: issue)
+        case Action.copy:
+            guard let text = issue.replacements.first else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            notify("Copied. Paste it where you need it.")
         default:
             break
         }
@@ -244,7 +357,8 @@ final class Engine {
     /// or the whole field when nothing is selected. This is the only place where text leaves
     /// the Mac, and it runs only after a click or a keyboard shortcut.
     private func askClaude(_ mode: ClaudeMode, about issue: Issue? = nil) {
-        guard !busy, let el = element else { return }
+        guard !busy else { return }
+        guard let el = element else { return askClaudeAboutSelection(mode) }
         guard claudeAllowed else {
             return notify("Claude is not allowed in \(app?.localizedName ?? "this app"). Allow it from the Redpen button or the menu bar.")
         }
@@ -262,9 +376,11 @@ final class Engine {
             return notify("This text is too long for one request. Select a part of it first.")
         }
         busy = true
+        scheduleUpdate()  // show the spinner
         claude.run(mode, input) { [weak self] result in
             guard let self else { return }
             self.busy = false
+            self.scheduleUpdate()
             // The answer belongs to the field it was requested for.
             guard let current = self.element, CFEqual(current, el) else { return }
             let found: [Suggestion]
@@ -303,13 +419,74 @@ final class Engine {
         }
     }
 
+    // MARK: - Selection mode
+    //
+    // Where Redpen cannot read a text field (a terminal, a code editor, or any app it does not
+    // support), the keyboard shortcuts still work: they take the selected text through the
+    // clipboard, and the answer can be pasted over the selection or copied.
+
+    private var selectionTarget: pid_t = 0
+
+    private func askClaudeAboutSelection(_ mode: ClaudeMode) {
+        guard let target = app, target.processIdentifier != getpid() else { return }
+        let name = target.localizedName ?? "this app"
+        guard !Settings.contains(Settings.excludedApps, target.bundleIdentifier ?? "") else {
+            return notify("Redpen is turned off in \(name).")
+        }
+        guard claudeAllowed else {
+            return notify("Claude is not allowed in \(name). Allow it from the Redpen menu in the menu bar.")
+        }
+        let pasteboard = NSPasteboard.general
+        let saved = pasteboard.string(forType: .string)
+        let before = pasteboard.changeCount
+        busy = true
+        // Wait until the shortcut's own keys are released, then copy the selection.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            press(8)  // Cmd+C
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                let copied = pasteboard.changeCount != before ? pasteboard.string(forType: .string) : nil
+                pasteboard.clearContents()
+                if let saved { pasteboard.setString(saved, forType: .string) }
+                let input = copied?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !input.isEmpty, (input as NSString).length <= 6000 else {
+                    self.busy = false
+                    return self.notify(input.isEmpty ? "Select the text first, then press the shortcut again."
+                                                     : "This text is too long for one request. Select a smaller part.")
+                }
+                self.notify("Asking Claude…")
+                var proofreading = false
+                if case .proofread = mode { proofreading = true }
+                // There are no underlines here, so Proofread also returns the whole corrected text.
+                let request = proofreading ? ClaudeMode.rewrite(goal: "correct only the mistakes and change as little as possible") : mode
+                self.claude.run(request, input) { result in
+                    self.busy = false
+                    switch result {
+                    case .failure(let failure):
+                        self.lastClaudeError = failure.message
+                        self.notify(failure.message)
+                    case .success(let found):
+                        self.lastClaudeError = nil
+                        guard let answer = found.first else { return }
+                        self.selectionTarget = target.processIdentifier
+                        self.present(Issue(kind: .rewrite, range: NSRange(), original: input,
+                                           category: proofreading ? "Claude · Proofread" : "Claude · Rewrite",
+                                           message: answer.reason,
+                                           tips: answer.tip?.components(separatedBy: "\n").filter { !$0.isEmpty } ?? [],
+                                           replacements: [answer.replacement], actions: [Action.copy]), mode: .modal)
+                    }
+                }
+            }
+        }
+    }
+
     private func notify(_ message: String) {
         present(Issue(kind: .rewrite, range: NSRange(), original: "", category: "Redpen", message: message, replacements: []),
                 mode: .pinned)
     }
 
     private func present(_ issue: Issue, mode: PopupMode) {
-        overlay.present(issue, mode: mode)
+        // Without a text field, the card is not tied to one and must survive the next update.
+        overlay.present(issue, mode: mode, floating: element == nil)
         if debug { log("presented: [\(issue.category)] \(issue.message.debugDescription) tips=\(issue.tips) actions=\(issue.actions) -> \(issue.replacements)") }
     }
 
@@ -376,7 +553,7 @@ final class Engine {
         let typing = !busy && Date().timeIntervalSince(lastEdit) < 1
         overlay.updateBadge(hasText && !typing && !clip.isInfinite && !clip.isEmpty
             ? BadgeState(anchor: clip, busy: busy, allowed: claudeAllowed, appName: app?.localizedName ?? "this app",
-                         count: issues.count)
+                         count: issues.count, corner: Settings.corner(for: app?.bundleIdentifier ?? ""))
             : nil)
 
         if debug {
@@ -448,7 +625,13 @@ final class Engine {
     /// Replaces the text that was sent for a Rewrite: the selection, or the whole field.
     /// Keystrokes behave the same in native and Chromium apps, also across paragraphs.
     private func applyRewrite(_ issue: Issue, _ replacement: String) {
-        guard let el = element, let focused = focusedElement(), CFEqual(focused, el) else { return }
+        guard let el = element else {
+            // Selection mode: the text came through the clipboard, and it goes back the same way.
+            // In an editor, pasting replaces the selection. In a terminal, it types at the prompt.
+            if app?.processIdentifier == selectionTarget { paste(replacement) }
+            return
+        }
+        guard let focused = focusedElement(), CFEqual(focused, el) else { return }
         if el.string(kAXSelectedTextAttribute) == issue.original {
             paste(replacement)  // the selection that was rewritten is still active
         } else if el.string(kAXValueAttribute) == issue.original {
@@ -469,6 +652,7 @@ final class Engine {
     //   kill -WINCH <pid>   show sample cards and step through the button's menus
     //   kill -INFO  <pid>   Explain the first local finding
     //   kill -ALRM  <pid>   Fix all spelling
+    //   kill -PROF  <pid>   move the keyboard focus to the first text area of the front window
     private let debug = UserDefaults.standard.bool(forKey: "debug")
     private var signalSources: [DispatchSourceSignal] = []
     private var lastLog = ""
@@ -487,6 +671,24 @@ final class Engine {
             (SIGUSR2, { [weak self] in self?.proofread() }),
             (SIGHUP, { [weak self] in self?.rewrite() }),
             (SIGWINCH, { [weak self] in self?.overlay.preview() }),
+            (SIGPROF, { [weak self] in
+                // Moves the keyboard focus to the first text area of the front window, as a click would.
+                guard let self, let pid = self.app?.processIdentifier else { return }
+                func find(_ el: AXUIElement, _ depth: Int) -> AXUIElement? {
+                    if el.string(kAXRoleAttribute) == kAXTextAreaRole { return el }
+                    guard depth < 16 else { return nil }
+                    for child in el.children.prefix(40) { if let found = find(child, depth + 1) { return found } }
+                    return nil
+                }
+                let window = AXUIElementCreateApplication(pid).element(kAXFocusedWindowAttribute)
+                if let area = window.flatMap({ find($0, 0) }) {
+                    area.set(kAXFocusedAttribute, kCFBooleanTrue)
+                    self.log("focus hook: " + describe(area) + "\n" + dumpTree(area)
+                        + "selection settable: \(area.select(NSRange(location: 0, length: 3)))")
+                } else {
+                    self.log("focus hook: no text area in the front window")
+                }
+            }),
             (SIGALRM, { [weak self] in
                 guard let self, let issue = self.issues.first(where: { $0.actions.contains(Action.fixAllSpelling) }) else { return }
                 self.perform(Action.fixAllSpelling, on: issue)
