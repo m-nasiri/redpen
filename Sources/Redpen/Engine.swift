@@ -311,6 +311,14 @@ final class Engine {
         }
         let ignored = Set(Settings.list(Settings.ignored))
         issues = (all + style).filter { !ignored.contains($0.original) }
+        if debug {
+            // Numbers only, so a finding that disappears can be traced to the stage that removed it.
+            let paragraphs = text.components(separatedBy: "\n")
+            let odd = text.unicodeScalars.filter { $0.value == 0x200B || $0.value == 0xFEFF || $0.value == 0xFFFC || $0.value == 0xA0 }.count
+            log("stages: macOS=\(localIssues(in: text).count) harper=\(fromHarper.count) skippedRanges=\(skipped.count)"
+                + " english=\(paragraphs.map { isEnglish($0) }) lengths=\(paragraphs.map { ($0 as NSString).length })"
+                + " specialCharacters=\(odd) afterFilters=\(all.count) claude=\(style.count) final=\(issues.count)")
+        }
         scheduleUpdate()  // draw the new list
     }
 
