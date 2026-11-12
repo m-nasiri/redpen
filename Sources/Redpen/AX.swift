@@ -126,10 +126,15 @@ func textSegments(of root: AXUIElement, text: String) -> [Segment] {
 /// screen reader mode, which changes how the editor behaves, so Redpen does not switch that on.
 /// In these apps the keyboard shortcuts work on the selected text instead.
 let selectionOnlyApps: Set<String> = [
-    "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
-    "net.kovidgoyal.kitty", "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium",
+    "dev.warp.Warp-Stable", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
+    "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium",
     "com.todesktop.230313mzl4w4u92",  // Cursor
 ]
+
+/// Terminals that expose their screen text and the cursor position. Here Redpen checks live,
+/// but only the typing box of a chat tool (see `terminalInputRange`), and it applies fixes
+/// with keystrokes, because a terminal's text cannot be edited in place.
+let terminalApps: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2"]
 
 /// Apps that build the accessibility tree of their web content only for assistive clients:
 /// Chromium browsers, and the WebKit apps Safari and Mail (the message editor is a web view).

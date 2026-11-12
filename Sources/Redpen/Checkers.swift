@@ -46,6 +46,58 @@ func isEnglish(_ text: String) -> Bool {
     return language == .english || confidence < 0.8 || (text as NSString).length < 20
 }
 
+// MARK: - Terminals
+
+// The lookahead rejects a numbered menu entry such as "› 1. Update now": there the mark shows
+// the selected choice, not a typing box.
+private let promptPattern = try! NSRegularExpression(pattern: "^[ │]*([❯›>])[ \u{00A0}](?!\\d+\\. )")
+
+/// In a terminal, almost everything on screen is commands and program output. The only prose is
+/// what the user is typing into a chat tool such as Claude Code or Codex. This finds that typing
+/// box: the lines around the cursor, starting at the tool's prompt mark.
+///
+/// "❯" and ">" are also common shell prompts, where the text is a command. So they count only
+/// when the line above is a horizontal rule, as chat tools draw around their box. "›" needs no rule.
+func terminalInputRange(in text: String, caret: Int) -> NSRange? {
+    let ns = text as NSString
+    guard ns.length > 0, caret >= 0, caret <= ns.length else { return nil }
+    func line(at location: Int) -> NSRange { ns.lineRange(for: NSRange(location: min(location, ns.length - 1), length: 0)) }
+    func content(_ r: NSRange) -> String {
+        ns.substring(with: r).trimmingCharacters(in: CharacterSet(charactersIn: " \u{00A0}\n│"))
+    }
+    func isRule(_ r: NSRange) -> Bool { content(r).first.map { "─━═╭╰".contains($0) } ?? false }
+
+    // Walk up from the cursor to the line that carries the prompt mark.
+    var first = line(at: caret)
+    var start: Int?
+    for _ in 0..<8 {
+        let string = ns.substring(with: first)
+        if let match = promptPattern.firstMatch(in: string, range: NSRange(location: 0, length: (string as NSString).length)) {
+            let mark = (string as NSString).substring(with: match.range(at: 1))
+            let ruleAbove = first.location > 0 && isRule(line(at: first.location - 1))
+            if mark == "›" || ruleAbove { start = first.location + match.range.length }
+            break
+        }
+        if isRule(first) || first.location == 0 { break }
+        first = line(at: first.location - 1)
+    }
+    guard let start else { return nil }
+
+    // The box can have more lines below the cursor. It ends at a rule or an empty line.
+    var last = line(at: caret)
+    for _ in 0..<8 {
+        let next = NSMaxRange(last)
+        guard next < ns.length else { break }
+        let following = line(at: next)
+        if isRule(following) || content(following).isEmpty { break }
+        last = following
+    }
+    var end = NSMaxRange(last)
+    let padding = CharacterSet(charactersIn: " \u{00A0}\n│")
+    while end > start, let scalar = UnicodeScalar(ns.character(at: end - 1)), padding.contains(scalar) { end -= 1 }
+    return end > start ? NSRange(location: start, length: end - start) : nil
+}
+
 // MARK: - Word difference, for showing what a Rewrite changed
 
 enum Change { case same, removed, added }
@@ -468,6 +520,18 @@ func selftest() {
     let chat = "Ask @mohammad.n in #dev-team, see https://example.com/a?b=c :thumbsup: and run `swiftt build`."
     let skipped = skippedRanges(in: chat).map { (chat as NSString).substring(with: $0) }
     precondition(skipped == ["@mohammad.n", "#dev-team", "https://example.com/a?b=c", ":thumbsup:", "`swiftt build`"], "\(skipped)")
+
+    // Terminal: only the typing box of a chat tool is checked, never a shell command.
+    let screen = "program output\n────────\n❯\u{00A0}I has went\n────────\n  footer" as NSString
+    let box = terminalInputRange(in: screen as String, caret: screen.range(of: "went").location + 4)
+    precondition(box.map { screen.substring(with: $0) } == "I has went")
+    let shell = "last output\n❯ git statuss"
+    precondition(terminalInputRange(in: shell, caret: (shell as NSString).length) == nil)
+    let codex = "› hello there\n\n  100% context left" as NSString
+    precondition(terminalInputRange(in: codex as String, caret: 8).map { codex.substring(with: $0) } == "hello there")
+
+    let menu = "› 1. Update now\n  2. Skip"
+    precondition(terminalInputRange(in: menu, caret: 5) == nil)
 
     // Rewrite difference, word by word.
     let diff = wordDiff("I has went home", "I went home quickly")

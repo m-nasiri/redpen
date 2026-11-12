@@ -104,6 +104,10 @@ final class Engine {
     private var suggestions: [Suggestion] = []
     private var busy = false
     private var lastEdit = Date.distantPast
+    /// In a terminal: the typing box of a chat tool, the only part that is checked. nil when
+    /// the cursor is not in such a box.
+    private var scope: NSRange?
+    private var isTerminal = false
 
     private var claudeAllowed: Bool { Settings.contains(Settings.claudeApps, app?.bundleIdentifier ?? "") }
 
@@ -227,10 +231,12 @@ final class Engine {
         if app?.processIdentifier != observedPid || (observer == nil && AXIsProcessTrusted()) { observe(app) }
         let excluded = Settings.contains(Settings.excludedApps, bundle)
         // Terminals and code editors get no live checking (see `selectionOnlyApps`).
-        let live = AXIsProcessTrusted() && !excluded && !selectionOnlyApps.contains(bundle)
+        // Debug aid: `debugLiveAll` reads terminals and code editors as normal fields, to inspect them.
+        let selectionOnly = selectionOnlyApps.contains(bundle) && !UserDefaults.standard.bool(forKey: "debugLiveAll")
+        let live = AXIsProcessTrusted() && !excluded && !selectionOnly
         let focused = live ? focusedElement() : nil
         guard let el = focused, isEditableText(el),
-              let value = el.string(kAXValueAttribute), (value as NSString).length <= 20_000 else {
+              let raw = el.string(kAXValueAttribute), (raw as NSString).length <= 20_000 else {
             element = nil
             text = ""
             issues = []
@@ -243,17 +249,31 @@ final class Engine {
             }
             return
         }
+        // A terminal reports empty cells as NUL characters. As spaces they keep every offset.
+        let value = raw.replacingOccurrences(of: "\0", with: " ")
+        isTerminal = terminalApps.contains(bundle)
+        let newScope = isTerminal
+            ? terminalInputRange(in: value, caret: el.range(kAXSelectedTextRangeAttribute)?.location ?? -1) : nil
         let sameElement = element.map { CFEqual($0, el) } ?? false
         if !sameElement {
             suggestions = []  // Proofread results belong to one field
             fixQueue = []
             observeField(el)
-            if debug { log("field: " + describe(el) + "\n" + dumpTree(el)) }
+            if debug {
+                // The last lines of the field with letters and digits masked: shows the layout
+                // (prompts, borders) without showing what the user wrote.
+                let masked = value.components(separatedBy: "\n").suffix(14).map { line in
+                    String(line.map { $0.isLetter || $0.isNumber ? "x" : $0 }.prefix(110))
+                }.joined(separator: "\n")
+                log("field: " + describe(el) + "\n" + dumpTree(el) + "visible=\(el.range(kAXVisibleCharacterRangeAttribute).map { "\($0)" } ?? "nil")"
+                    + " caret=\(el.range(kAXSelectedTextRangeAttribute).map { "\($0)" } ?? "nil") length=\((value as NSString).length)\nmasked tail:\n" + masked)
+            }
         }
-        if !sameElement || value != text {
-            if sameElement { lastEdit = Date() }
+        if !sameElement || value != text || newScope != scope {
+            if sameElement, value != text { lastEdit = Date() }
             element = el
             text = value
+            scope = newScope
             recompute()
             harper.check(value)  // asynchronous; calls recompute() again when done
             segmentsStale = true
@@ -293,7 +313,19 @@ final class Engine {
 
         // Proofread results are text pairs. They are located again after every edit, so their
         // underlines survive edits elsewhere and disappear once the flagged words change.
-        let style = locate(suggestions, in: text, at: 0)
+        var checked = text
+        var offset = 0
+        if isTerminal {
+            // Only the typing box counts. The rest of the screen is commands and output.
+            guard let scope else {
+                issues = []
+                return scheduleUpdate()
+            }
+            all.removeAll { NSIntersectionRange($0.range, scope) != $0.range }
+            checked = (text as NSString).substring(with: scope)
+            offset = scope.location
+        }
+        let style = locate(suggestions, in: checked, at: offset)
         // One underline per problem: a Claude suggestion replaces the local findings it covers.
         all.removeAll { overlaps(style.map(\.range), $0) }
 
@@ -315,6 +347,10 @@ final class Engine {
             // Numbers only, so a finding that disappears can be traced to the stage that removed it.
             let paragraphs = text.components(separatedBy: "\n")
             let odd = text.unicodeScalars.filter { $0.value == 0x200B || $0.value == 0xFEFF || $0.value == 0xFFFC || $0.value == 0xA0 }.count
+            let tail = text.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.suffix(12).map { line in
+                String(line.map { $0.isLetter || $0.isNumber ? "x" : $0 }.prefix(100))
+            }.joined(separator: "\n")
+            log("masked tail (letters and digits hidden):\n" + tail)
             log("stages: macOS=\(localIssues(in: text).count) harper=\(fromHarper.count) skippedRanges=\(skipped.count)"
                 + " english=\(paragraphs.map { isEnglish($0) }) lengths=\(paragraphs.map { ($0 as NSString).length })"
                 + " specialCharacters=\(odd) afterFilters=\(all.count) claude=\(style.count) final=\(issues.count)")
@@ -378,7 +414,14 @@ final class Engine {
             input = String(sentence.trimmingCharacters(in: .whitespacesAndNewlines).prefix(600))
         } else {
             let selection = el.string(kAXSelectedTextAttribute) ?? ""
-            input = selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : selection
+            if !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                input = selection
+            } else if isTerminal {
+                guard let scope else { return notify("Type in the chat box first, or select the text.") }
+                input = (text as NSString).substring(with: scope)
+            } else {
+                input = text
+            }
         }
         guard (input as NSString).length <= 6000 else {
             return notify("This text is too long for one request. Select a part of it first.")
@@ -557,7 +600,7 @@ final class Engine {
         overlay.show(marks)
 
         // The button needs text to work on, and it stays out of the way while the user types.
-        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (!isTerminal || scope != nil)
         let typing = !busy && Date().timeIntervalSince(lastEdit) < 1
         overlay.updateBadge(hasText && !typing && !clip.isInfinite && !clip.isEmpty
             ? BadgeState(anchor: clip, busy: busy, allowed: claudeAllowed, appName: app?.localizedName ?? "this app",
@@ -591,6 +634,7 @@ final class Engine {
         // The text may have changed since the check. Never write to a stale range.
         guard NSMaxRange(issue.range) <= ns.length, ns.substring(with: issue.range) == issue.original else { return }
         LearningLog.record(issue, replacement)
+        if isTerminal { return applyInTerminal(issue, replacement, in: el) }
         // Chromium does not count paragraph breaks in selection offsets, but it does in the text.
         // So an offset that is right for the text can select the wrong characters. The expected
         // shift is one position back per line break before the issue; the other shifts are fallbacks.
@@ -639,6 +683,7 @@ final class Engine {
             if app?.processIdentifier == selectionTarget { paste(replacement) }
             return
         }
+        if isTerminal { return replaceTerminalInput(issue, replacement, in: el) }
         guard let focused = focusedElement(), CFEqual(focused, el) else { return }
         if el.string(kAXSelectedTextAttribute) == issue.original {
             paste(replacement)  // the selection that was rewritten is still active
@@ -648,6 +693,47 @@ final class Engine {
         } else {
             notify("The text changed after the request, so nothing was replaced.")
         }
+    }
+
+    // MARK: - Writing in a terminal
+    //
+    // A terminal's text cannot be changed through the Accessibility API. The only way in is the
+    // keyboard, so a fix is typed: move the cursor, delete, paste.
+
+    private func keys(_ code: CGKeyCode, _ count: Int) {
+        for _ in 0..<count {
+            press(code, flags: [])
+            usleep(4_000)
+        }
+    }
+
+    private func applyInTerminal(_ issue: Issue, _ replacement: String, in el: AXUIElement) {
+        let line = (text as NSString).lineRange(for: issue.range)
+        // Cursor distance equals text distance only within one screen line.
+        guard let caret = el.range(kAXSelectedTextRangeAttribute)?.location,
+              caret >= line.location, caret <= NSMaxRange(line) else {
+            return notify("Move the cursor to the line with these words, then apply the fix again.")
+        }
+        let distance = caret - NSMaxRange(issue.range)
+        keys(distance >= 0 ? 123 : 124, abs(distance))  // left or right arrow, to the end of the words
+        keys(51, issue.range.length)                    // delete them
+        usleep(30_000)
+        if !replacement.isEmpty { paste(replacement) }
+        // Put the cursor back where the user was typing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { if distance > 0 { self.keys(124, distance) } }
+    }
+
+    private func replaceTerminalInput(_ issue: Issue, _ replacement: String, in el: AXUIElement) {
+        guard let scope, let caret = el.range(kAXSelectedTextRangeAttribute)?.location,
+              (text as NSString).substring(with: scope) == issue.original,
+              !issue.original.contains("\n"), caret == NSMaxRange(scope) else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(replacement, forType: .string)
+            return notify("Redpen can replace the text only when it is on one line and the cursor is at its end. The new text is copied, so you can paste it.")
+        }
+        keys(51, scope.length)
+        usleep(30_000)
+        paste(replacement)
     }
 
     // MARK: - Debugging
@@ -695,6 +781,22 @@ final class Engine {
                         + "selection settable: \(area.select(NSRange(location: 0, length: 3)))")
                 } else {
                     self.log("focus hook: no text area in the front window")
+                }
+            }),
+            (SIGXCPU, { [weak self] in
+                // Types a sample sentence, as the keyboard would. Only into a terminal or code
+                // editor, so a test can never type into a chat or a document by accident.
+                let bundle = self?.app?.bundleIdentifier ?? ""
+                guard let self, selectionOnlyApps.contains(bundle) || terminalApps.contains(bundle) else { return }
+                let source = CGEventSource(stateID: .combinedSessionState)
+                for character in "I has went to teh store and buyed three apple" {
+                    for down in [true, false] {
+                        let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
+                        var units = Array(String(character).utf16)
+                        event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+                        event?.post(tap: .cghidEventTap)
+                    }
+                    usleep(12_000)
                 }
             }),
             (SIGALRM, { [weak self] in
