@@ -109,6 +109,14 @@ final class Engine {
     private var scope: NSRange?
     private var isTerminal = false
 
+    /// The text of the typing box, or nil when there is none. The range is checked against the
+    /// current text: a result from a background checker can arrive after the text has changed,
+    /// and a range that is out of bounds must never reach `substring`.
+    private var scopedText: String? {
+        guard let scope, NSMaxRange(scope) <= (text as NSString).length else { return nil }
+        return (text as NSString).substring(with: scope)
+    }
+
     private var claudeAllowed: Bool { Settings.contains(Settings.claudeApps, app?.bundleIdentifier ?? "") }
 
     func start() {
@@ -239,6 +247,8 @@ final class Engine {
               let raw = el.string(kAXValueAttribute), (raw as NSString).length <= 20_000 else {
             element = nil
             text = ""
+            scope = nil
+            isTerminal = false
             issues = []
             suggestions = []
             fixQueue = []
@@ -317,12 +327,12 @@ final class Engine {
         var offset = 0
         if isTerminal {
             // Only the typing box counts. The rest of the screen is commands and output.
-            guard let scope else {
+            guard let scope, let box = scopedText else {
                 issues = []
                 return scheduleUpdate()
             }
             all.removeAll { NSIntersectionRange($0.range, scope) != $0.range }
-            checked = (text as NSString).substring(with: scope)
+            checked = box
             offset = scope.location
         }
         let style = locate(suggestions, in: checked, at: offset)
@@ -417,8 +427,8 @@ final class Engine {
             if !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 input = selection
             } else if isTerminal {
-                guard let scope else { return notify("Type in the chat box first, or select the text.") }
-                input = (text as NSString).substring(with: scope)
+                guard let box = scopedText else { return notify("Type in the chat box first, or select the text.") }
+                input = box
             } else {
                 input = text
             }
@@ -708,6 +718,7 @@ final class Engine {
     }
 
     private func applyInTerminal(_ issue: Issue, _ replacement: String, in el: AXUIElement) {
+        guard NSMaxRange(issue.range) <= (text as NSString).length else { return }
         let line = (text as NSString).lineRange(for: issue.range)
         // Cursor distance equals text distance only within one screen line.
         guard let caret = el.range(kAXSelectedTextRangeAttribute)?.location,
@@ -725,7 +736,7 @@ final class Engine {
 
     private func replaceTerminalInput(_ issue: Issue, _ replacement: String, in el: AXUIElement) {
         guard let scope, let caret = el.range(kAXSelectedTextRangeAttribute)?.location,
-              (text as NSString).substring(with: scope) == issue.original,
+              scopedText == issue.original,
               !issue.original.contains("\n"), caret == NSMaxRange(scope) else {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(replacement, forType: .string)
