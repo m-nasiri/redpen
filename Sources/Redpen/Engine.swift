@@ -808,9 +808,17 @@ final class Engine {
                 // Types a sample sentence, as the keyboard would. Only into a terminal or code
                 // editor, so a test can never type into a chat or a document by accident.
                 let bundle = self?.app?.bundleIdentifier ?? ""
-                guard let self, selectionOnlyApps.contains(bundle) || terminalApps.contains(bundle) else { return }
+                let claudeApp = bundle.hasPrefix("com.anthropic")
+                guard let self, selectionOnlyApps.contains(bundle) || terminalApps.contains(bundle) || claudeApp else { return }
                 let source = CGEventSource(stateID: .combinedSessionState)
-                for character in "I has went to teh store and buyed three apple" {
+                let sample = "I has went to teh store and buyed three apple"
+                if claudeApp {
+                    // In the Claude app's prompt box the sample is removed again after 4 seconds.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                        for _ in sample { press(51, flags: []); usleep(8_000) }
+                    }
+                }
+                for character in sample {
                     for down in [true, false] {
                         let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
                         var units = Array(String(character).utf16)
