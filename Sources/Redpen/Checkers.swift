@@ -5,7 +5,7 @@ struct Issue: Equatable {
     /// `.rewrite` is not a finding in the text: it carries a Rewrite result or a notice to the popup.
     enum Kind { case spelling, grammar, style, rewrite }
     let kind: Kind
-    let range: NSRange  // UTF-16 offsets into the field's text
+    var range: NSRange  // UTF-16 offsets into the field's text
     let original: String
     /// Shown as the card's heading, for example "Word Choice" or "Claude · Grammar".
     let category: String
@@ -70,11 +70,14 @@ func terminalInputRange(in text: String, caret: Int) -> NSRange? {
     // Walk up from the cursor to the line that carries the prompt mark.
     var first = line(at: caret)
     var start: Int?
-    for _ in 0..<8 {
+    var ruled = false  // the box has rule lines above and below, so an empty line is part of it
+    // ponytail: a message of more than 60 screen lines is not checked. Raise the two limits if needed.
+    for _ in 0..<60 {
         let string = ns.substring(with: first)
         if let match = promptPattern.firstMatch(in: string, range: NSRange(location: 0, length: (string as NSString).length)) {
             let mark = (string as NSString).substring(with: match.range(at: 1))
             let ruleAbove = first.location > 0 && isRule(line(at: first.location - 1))
+            ruled = ruleAbove
             if mark == "›" || ruleAbove { start = first.location + match.range.length }
             break
         }
@@ -85,11 +88,11 @@ func terminalInputRange(in text: String, caret: Int) -> NSRange? {
 
     // The box can have more lines below the cursor. It ends at a rule or an empty line.
     var last = line(at: caret)
-    for _ in 0..<8 {
+    for _ in 0..<60 {
         let next = NSMaxRange(last)
         guard next < ns.length else { break }
         let following = line(at: next)
-        if isRule(following) || content(following).isEmpty { break }
+        if isRule(following) || (!ruled && content(following).isEmpty) { break }
         last = following
     }
     var end = NSMaxRange(last)
@@ -529,6 +532,12 @@ func selftest() {
     precondition(terminalInputRange(in: shell, caret: (shell as NSString).length) == nil)
     let codex = "› hello there\n\n  100% context left" as NSString
     precondition(terminalInputRange(in: codex as String, caret: 8).map { codex.substring(with: $0) } == "hello there")
+
+    // A long message with a paragraph break: the whole box is found from its last line.
+    let long = "────\n❯ one\n" + String(repeating: "  more words\n", count: 12) + "\n  I has went\n────\n  status" as NSString
+    let longBox = terminalInputRange(in: long as String, caret: long.range(of: "went").location + 4)
+    precondition(longBox.map { long.substring(with: $0) }?.hasPrefix("one\n") == true)
+    precondition(longBox.map { long.substring(with: $0) }?.hasSuffix("I has went") == true)
 
     let menu = "› 1. Update now\n  2. Skip"
     precondition(terminalInputRange(in: menu, caret: 5) == nil)

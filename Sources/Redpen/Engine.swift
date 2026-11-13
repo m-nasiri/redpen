@@ -212,7 +212,7 @@ final class Engine {
     func settingsChanged() {
         harper.reset()
         recompute()
-        harper.check(text)
+        harper.check(isTerminal ? scopedText ?? "" : text)
     }
 
     func proofread() { askClaude(.proofread) }
@@ -244,7 +244,10 @@ final class Engine {
         let live = AXIsProcessTrusted() && !excluded && !selectionOnly
         let focused = live ? focusedElement() : nil
         guard let el = focused, isEditableText(el),
-              let raw = el.string(kAXValueAttribute), (raw as NSString).length <= 20_000 else {
+              let raw = el.string(kAXValueAttribute),
+              // ponytail: a terminal reports its whole screen, and possibly history lines too, so
+              // its limit is higher. Only the typing box is checked there, and that is short.
+              (raw as NSString).length <= (terminalApps.contains(bundle) ? 500_000 : 20_000) else {
             element = nil
             text = ""
             scope = nil
@@ -280,12 +283,15 @@ final class Engine {
             }
         }
         if !sameElement || value != text || newScope != scope {
-            if sameElement, value != text { lastEdit = Date() }
+            let oldBox = scopedText
+            let changed = value != text
             element = el
             text = value
             scope = newScope
+            // In a terminal, only a change inside the typing box is an edit by the user.
+            if sameElement, isTerminal ? scopedText != oldBox : changed { lastEdit = Date() }
             recompute()
-            harper.check(value)  // asynchronous; calls recompute() again when done
+            harper.check(isTerminal ? scopedText ?? "" : value)  // asynchronous; calls recompute() again when done
             segmentsStale = true
         }
         if segmentsStale { refreshGeometry(el) }
@@ -308,8 +314,20 @@ final class Engine {
         func overlaps(_ ranges: [NSRange], _ issue: Issue) -> Bool {
             ranges.contains { NSIntersectionRange($0, issue.range).length > 0 }
         }
-        var all = localIssues(in: text)
-        let fromHarper = harper.cached(text)
+        // In a terminal only the typing box is checked. The rest of the screen is commands and
+        // output, and it changes all the time while a chat tool works.
+        var checked = text
+        var offset = 0
+        if isTerminal {
+            guard let scope, let box = scopedText else {
+                issues = []
+                return scheduleUpdate()
+            }
+            checked = box
+            offset = scope.location
+        }
+        var all = localIssues(in: checked)
+        let fromHarper = harper.cached(checked)
         // Where both checkers flag the same words: Harper wins for grammar, because the macOS
         // grammar advice is weak. macOS wins for spelling, because its guesses are better.
         let harperGrammar = fromHarper.filter { $0.kind != .spelling }.map(\.range)
@@ -317,23 +335,15 @@ final class Engine {
         for issue in fromHarper where !overlaps(all.map(\.range), issue) { all.append(issue) }
 
         // Leave out what is not English prose, and the words the user added to the dictionary.
-        let skipped = skippedRanges(in: text)
+        let skipped = skippedRanges(in: checked)
         let dictionary = Set(Settings.list(Settings.dictionary).map { $0.lowercased() })
         all.removeAll { overlaps(skipped, $0) || ($0.kind == .spelling && dictionary.contains($0.original.lowercased())) }
 
         // Proofread results are text pairs. They are located again after every edit, so their
         // underlines survive edits elsewhere and disappear once the flagged words change.
-        var checked = text
-        var offset = 0
-        if isTerminal {
-            // Only the typing box counts. The rest of the screen is commands and output.
-            guard let scope, let box = scopedText else {
-                issues = []
-                return scheduleUpdate()
-            }
-            all.removeAll { NSIntersectionRange($0.range, scope) != $0.range }
-            checked = box
-            offset = scope.location
+        // The checkers saw the box alone. The rest of the engine works with screen offsets.
+        if offset > 0 {
+            all = all.map { var issue = $0; issue.range.location += offset; return issue }
         }
         let style = locate(suggestions, in: checked, at: offset)
         // One underline per problem: a Claude suggestion replaces the local findings it covers.
@@ -355,13 +365,13 @@ final class Engine {
         issues = (all + style).filter { !ignored.contains($0.original) }
         if debug {
             // Numbers only, so a finding that disappears can be traced to the stage that removed it.
-            let paragraphs = text.components(separatedBy: "\n")
-            let odd = text.unicodeScalars.filter { $0.value == 0x200B || $0.value == 0xFEFF || $0.value == 0xFFFC || $0.value == 0xA0 }.count
+            let paragraphs = checked.components(separatedBy: "\n")
+            let odd = checked.unicodeScalars.filter { $0.value == 0x200B || $0.value == 0xFEFF || $0.value == 0xFFFC || $0.value == 0xA0 }.count
             let tail = text.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.suffix(12).map { line in
                 String(line.map { $0.isLetter || $0.isNumber ? "x" : $0 }.prefix(100))
             }.joined(separator: "\n")
             log("masked tail (letters and digits hidden):\n" + tail)
-            log("stages: macOS=\(localIssues(in: text).count) harper=\(fromHarper.count) skippedRanges=\(skipped.count)"
+            log("stages: macOS=\(localIssues(in: checked).count) harper=\(fromHarper.count) skippedRanges=\(skipped.count)"
                 + " english=\(paragraphs.map { isEnglish($0) }) lengths=\(paragraphs.map { ($0 as NSString).length })"
                 + " specialCharacters=\(odd) afterFilters=\(all.count) claude=\(style.count) final=\(issues.count)")
         }
@@ -808,6 +818,52 @@ final class Engine {
                         event?.post(tap: .cghidEventTap)
                     }
                     usleep(12_000)
+                }
+            }),
+            (SIGVTALRM, { [weak self] in
+                // Probe: what the terminals and the Claude app report, without bringing them to
+                // the front. Numbers only, never the text.
+                for running in NSWorkspace.shared.runningApplications {
+                    let bundle = running.bundleIdentifier ?? ""
+                    guard terminalApps.contains(bundle) || bundle.hasPrefix("com.anthropic") else { continue }
+                    let appElement = AXUIElementCreateApplication(running.processIdentifier)
+                    appElement.set("AXManualAccessibility", kCFBooleanTrue)
+                    let started = Date()
+                    let el = appElement.element(kAXFocusedUIElementAttribute)
+                    let value = el?.string(kAXValueAttribute)?.replacingOccurrences(of: "\0", with: " ")
+                    let ms = Int(Date().timeIntervalSince(started) * 1000)
+                    let caret = el?.range(kAXSelectedTextRangeAttribute)?.location ?? -1
+                    let box = value.flatMap { terminalInputRange(in: $0, caret: caret) }
+                    self?.log("probe \(bundle): role=\(el?.string(kAXRoleAttribute) ?? "none") length=\(value.map { "\(($0 as NSString).length)" } ?? "nil")"
+                        + " lines=\(value?.components(separatedBy: "\n").count ?? 0) caret=\(caret) readMs=\(ms) box=\(box.map { "\($0)" } ?? "nil")")
+                    if el == nil {
+                        // A background web app reports no focus. Look for its text fields instead.
+                        var nodes = 0
+                        var found: [String] = []
+                        func walk(_ node: AXUIElement, _ depth: Int) {
+                            nodes += 1
+                            let role = node.string(kAXRoleAttribute) ?? "?"
+                            if role == kAXTextAreaRole || role == kAXTextFieldRole {
+                                found.append("\(role) depth=\(depth) length=\(node.string(kAXValueAttribute).map { ($0 as NSString).length } ?? -1)"
+                                    + " editableAncestor=\(node.element("AXHighestEditableAncestor") != nil) frame=\(node.frame.map { "\($0)" } ?? "nil")")
+                            }
+                            guard depth < 40, nodes < 4000 else { return }
+                            for child in node.children { walk(child, depth + 1) }
+                        }
+                        let windows = appElement.raw(kAXWindowsAttribute) as? [AXUIElement] ?? []
+                        windows.forEach { walk($0, 0) }
+                        let walkMs = Int(Date().timeIntervalSince(started) * 1000)
+                        self?.log("probe \(bundle) tree: windows=\(windows.count) nodes=\(nodes) walkMs=\(walkMs)\n" + found.joined(separator: "\n"))
+                    }
+                    // The lines around the cursor, with letters and digits masked.
+                    guard let value, caret >= 0, caret <= (value as NSString).length else { continue }
+                    let before = (value as NSString).substring(to: caret).components(separatedBy: "\n")
+                    let all = value.components(separatedBy: "\n")
+                    let row = before.count - 1
+                    let context = all[max(0, row - 8)...min(all.count - 1, row + 5)].enumerated().map { i, line in
+                        (max(0, row - 8) + i == row ? "→" : " ") + String(line.map { $0.isLetter || $0.isNumber ? "x" : $0 }.prefix(100))
+                    }.joined(separator: "\n")
+                    self?.log("probe context (cursor column \(before.last.map { ($0 as NSString).length } ?? -1)):\n" + context)
                 }
             }),
             (SIGALRM, { [weak self] in
