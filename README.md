@@ -133,3 +133,7 @@ Bug reports and pull requests are welcome. For a bug, name the app, its version,
 
 - [Harper](https://github.com/Automattic/harper), the offline grammar checker
 - [Claude Code](https://claude.com/claude-code), used for the on-demand checks
+
+## License
+
+[MIT](LICENSE)
