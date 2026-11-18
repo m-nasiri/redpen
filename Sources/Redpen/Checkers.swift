@@ -520,9 +520,9 @@ func selftest() {
     precondition(!isEnglish("من نمی‌دانم این برنامه چطور کار می‌کند"))
 
     // Links, mentions, emoji codes, and code are not prose.
-    let chat = "Ask @mohammad.n in #dev-team, see https://example.com/a?b=c :thumbsup: and run `swiftt build`."
+    let chat = "Ask @sam.n in #dev-team, see https://example.com/a?b=c :thumbsup: and run `swiftt build`."
     let skipped = skippedRanges(in: chat).map { (chat as NSString).substring(with: $0) }
-    precondition(skipped == ["@mohammad.n", "#dev-team", "https://example.com/a?b=c", ":thumbsup:", "`swiftt build`"], "\(skipped)")
+    precondition(skipped == ["@sam.n", "#dev-team", "https://example.com/a?b=c", ":thumbsup:", "`swiftt build`"], "\(skipped)")
 
     // Terminal: only the typing box of a chat tool is checked, never a shell command.
     let screen = "program output\n────────\n❯\u{00A0}I has went\n────────\n  footer" as NSString
