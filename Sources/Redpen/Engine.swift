@@ -142,7 +142,41 @@ final class Engine {
         // are seen out of place for too long.
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.scheduleUpdate() }
         scheduleUpdate()
+        installStatusHook()
         if debug { installTestHooks() }
+    }
+
+    private let started = Date()
+    private var statusSource: DispatchSourceSignal?
+
+    /// `kill -URG <pid>` writes the engine's state to $TMPDIR/redpen-status.txt. It works without
+    /// debug mode and holds numbers only, never text, so a process that has stopped showing
+    /// underlines can be inspected before it is restarted. SIGURG is ignored by default, so the
+    /// signal is harmless for a build without this hook.
+    private func installStatusHook() {
+        signal(SIGURG, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGURG, queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let front = NSWorkspace.shared.frontmostApplication
+            let focused = focusedElement()
+            let lines = [
+                "uptimeHours=\(Int(Date().timeIntervalSince(self.started) / 3600)) trusted=\(AXIsProcessTrusted())",
+                "front=\(front?.bundleIdentifier ?? "?") observerAlive=\(self.observer != nil) observesFront=\(self.observedPid == front?.processIdentifier)",
+                "focusRole=\(focused?.string(kAXRoleAttribute) ?? "none") editable=\(focused.map(isEditableText) ?? false)"
+                    + " valueLength=\(focused?.string(kAXValueAttribute).map { ($0 as NSString).length } ?? -1)",
+                "hasField=\(self.element != nil) textLength=\((self.text as NSString).length) terminal=\(self.isTerminal)"
+                    + " box=\(self.scope.map { "\($0)" } ?? "nil") issues=\(self.issues.count) busy=\(self.busy)",
+                "secondsSinceTick=\(Int(Date().timeIntervalSince(self.lastTick))) pendingUpdate=\(self.pendingUpdate != nil)"
+                    + " harperInstalled=\(HarperChecker.isInstalled)",
+                "windows: " + NSApp.windows.map { "visible=\($0.isVisible) frame=\($0.frame)" }.joined(separator: " | "),
+                "screens: " + NSScreen.screens.map { "\($0.frame)" }.joined(separator: " | "),
+            ]
+            try? lines.joined(separator: "\n").write(
+                to: FileManager.default.temporaryDirectory.appendingPathComponent("redpen-status.txt"), atomically: true, encoding: .utf8)
+        }
+        source.resume()
+        statusSource = source
     }
 
     // MARK: - Updates
