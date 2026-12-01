@@ -52,6 +52,21 @@ func isEnglish(_ text: String) -> Bool {
 // the selected choice, not a typing box.
 private let promptPattern = try! NSRegularExpression(pattern: "^[ │]*([❯›>])[ \u{00A0}](?!\\d+\\. )")
 
+/// iTerm2 leaves the unwritten cells at the end of a screen line out of its text, but it counts
+/// them in the cursor position. A chat tool does not write a trailing space, so after each word
+/// the reported cursor is on the next line: at column 0 after one space, at column 1 after two.
+/// Returns the end of the line that really holds the cursor, and how many cells after it the cursor is.
+/// ponytail: three or more trailing spaces are not recognized, because a real cursor inside a
+/// typing box is at column 2 or later (the box indents its lines). Compare with the line
+/// indentation if that case matters.
+func terminalCaret(in text: String, reported: Int) -> (location: Int, overshoot: Int) {
+    let ns = text as NSString
+    guard reported > 0, reported <= ns.length else { return (reported, 0) }
+    let newline = ns.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: reported))
+    guard newline.location != NSNotFound, reported - NSMaxRange(newline) < 2 else { return (reported, 0) }
+    return (newline.location, reported - NSMaxRange(newline) + 1)
+}
+
 /// In a terminal, almost everything on screen is commands and program output. The only prose is
 /// what the user is typing into a chat tool such as Claude Code or Codex. This finds that typing
 /// box: the lines around the cursor, starting at the tool's prompt mark.
@@ -61,6 +76,7 @@ private let promptPattern = try! NSRegularExpression(pattern: "^[ │]*([❯›>
 func terminalInputRange(in text: String, caret: Int) -> NSRange? {
     let ns = text as NSString
     guard ns.length > 0, caret >= 0, caret <= ns.length else { return nil }
+    let caret = terminalCaret(in: text, reported: caret).location
     func line(at location: Int) -> NSRange { ns.lineRange(for: NSRange(location: min(location, ns.length - 1), length: 0)) }
     func content(_ r: NSRange) -> String {
         ns.substring(with: r).trimmingCharacters(in: CharacterSet(charactersIn: " \u{00A0}\n│"))
@@ -538,6 +554,15 @@ func selftest() {
     let longBox = terminalInputRange(in: long as String, caret: long.range(of: "went").location + 4)
     precondition(longBox.map { long.substring(with: $0) }?.hasPrefix("one\n") == true)
     precondition(longBox.map { long.substring(with: $0) }?.hasSuffix("I has went") == true)
+
+    // After a trailing space, iTerm2 reports the cursor on the next line. The box is still found.
+    let rule = screen.range(of: "\n────────\n  footer").location + 1  // start of the rule below the box
+    for reported in [rule, rule + 1] {
+        precondition(terminalInputRange(in: screen as String, caret: reported).map { screen.substring(with: $0) } == "I has went")
+    }
+    precondition(terminalInputRange(in: codex as String, caret: 14).map { codex.substring(with: $0) } == "hello there")
+    precondition(terminalCaret(in: screen as String, reported: rule) == (rule - 1, 1))
+    precondition(terminalCaret(in: screen as String, reported: rule - 1) == (rule - 1, 0))
 
     let menu = "› 1. Update now\n  2. Skip"
     precondition(terminalInputRange(in: menu, caret: 5) == nil)

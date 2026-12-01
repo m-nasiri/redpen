@@ -791,11 +791,11 @@ final class Engine {
         guard NSMaxRange(issue.range) <= (text as NSString).length else { return }
         let line = (text as NSString).lineRange(for: issue.range)
         // Cursor distance equals text distance only within one screen line.
-        guard let caret = el.range(kAXSelectedTextRangeAttribute)?.location,
-              caret >= line.location, caret <= NSMaxRange(line) else {
+        guard let caret = el.range(kAXSelectedTextRangeAttribute).map({ terminalCaret(in: text, reported: $0.location) }),
+              caret.location >= line.location, caret.location <= NSMaxRange(line) else {
             return notify("Move the cursor to the line with these words, then apply the fix again.")
         }
-        let distance = caret - NSMaxRange(issue.range)
+        let distance = caret.location + caret.overshoot - NSMaxRange(issue.range)
         keys(distance >= 0 ? 123 : 124, abs(distance))  // left or right arrow, to the end of the words
         keys(51, issue.range.length)                    // delete them
         usleep(30_000)
@@ -805,14 +805,14 @@ final class Engine {
     }
 
     private func replaceTerminalInput(_ issue: Issue, _ replacement: String, in el: AXUIElement) {
-        guard let scope, let caret = el.range(kAXSelectedTextRangeAttribute)?.location,
+        guard let scope, let caret = el.range(kAXSelectedTextRangeAttribute).map({ terminalCaret(in: text, reported: $0.location) }),
               scopedText == issue.original,
-              !issue.original.contains("\n"), caret == NSMaxRange(scope) else {
+              !issue.original.contains("\n"), caret.location == NSMaxRange(scope) else {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(replacement, forType: .string)
             return notify("Redpen can replace the text only when it is on one line and the cursor is at its end. The new text is copied, so you can paste it.")
         }
-        keys(51, scope.length)
+        keys(51, scope.length + caret.overshoot)  // the trailing spaces too
         usleep(30_000)
         paste(replacement)
     }
