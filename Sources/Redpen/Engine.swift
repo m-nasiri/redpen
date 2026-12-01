@@ -149,6 +149,24 @@ final class Engine {
     private let started = Date()
     private var statusSource: DispatchSourceSignal?
 
+    // The last state changes, as numbers and app names only. The status report prints them, so a
+    // failure can be traced after the user has left the field where it happened.
+    private var history: [String] = []
+    private var lastNote = ""
+    private static let clock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        return formatter
+    }()
+
+    private func note(_ state: String) {
+        guard state != lastNote else { return }
+        lastNote = state
+        history.append(Self.clock.string(from: Date()) + " " + state)
+        // ponytail: 400 lines cover some minutes of typing. Write to a file if that is too short.
+        if history.count > 400 { history.removeFirst(100) }
+    }
+
     /// `kill -URG <pid>` writes the engine's state to $TMPDIR/redpen-status.txt. It works without
     /// debug mode and holds numbers only, never text, so a process that has stopped showing
     /// underlines can be inspected before it is restarted. SIGURG is ignored by default, so the
@@ -171,7 +189,8 @@ final class Engine {
                     + " harperInstalled=\(HarperChecker.isInstalled)",
                 "windows: " + NSApp.windows.map { "visible=\($0.isVisible) frame=\($0.frame)" }.joined(separator: " | "),
                 "screens: " + NSScreen.screens.map { "\($0.frame)" }.joined(separator: " | "),
-            ]
+                "history:",
+            ] + self.history
             try? lines.joined(separator: "\n").write(
                 to: FileManager.default.temporaryDirectory.appendingPathComponent("redpen-status.txt"), atomically: true, encoding: .utf8)
         }
@@ -290,6 +309,8 @@ final class Engine {
             suggestions = []
             fixQueue = []
             overlay.clear()
+            note("app=\(bundle) no field: trusted=\(AXIsProcessTrusted()) excluded=\(excluded) selectionOnly=\(selectionOnly)"
+                + " focusRole=\(focused?.string(kAXRoleAttribute) ?? "none")")
             if debug {
                 log("no text field (trusted=\(AXIsProcessTrusted()), excluded=\(excluded), app=\(app?.bundleIdentifier ?? "?"))"
                     + " focus: \(focused.map(describe) ?? "none")")
@@ -660,6 +681,11 @@ final class Engine {
             ? BadgeState(anchor: clip, busy: busy, allowed: claudeAllowed, appName: app?.localizedName ?? "this app",
                          count: issues.count, corner: Settings.corner(for: app?.bundleIdentifier ?? ""))
             : nil)
+        // A terminal's length changes with every line of program output, which would flood the history.
+        note("app=\(app?.bundleIdentifier ?? "?") length=\(isTerminal ? "-" : "\((text as NSString).length)") box=\(scope.map { "\($0.length)" } ?? "-")"
+            + " issues=\(issues.count) marks=\(marks.count)"
+            + " counter=\(!hasText ? "noText" : typing ? "typing" : clip.isInfinite || clip.isEmpty ? "noClip" : "shown")"
+            + " positions=\(useSegments ? "segments:\(segments.count)" : "native")")
 
         if debug {
             log("app=\(app?.bundleIdentifier ?? "?") claude=\(claudeAllowed) busy=\(busy)"
